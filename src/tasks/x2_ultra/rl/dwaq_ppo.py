@@ -1,6 +1,11 @@
-"""DreamWaQ PPO algorithm (PPO + β-VAE context encoder loss).
+"""DreamWaQ PPO algorithm with decoupled PPO & β-VAE optimizers.
 
-Ported from G1DWAQ_Lab (TienKung-Lab/rsl_rl/rsl_rl/algorithms/dwaq_ppo.py).
+Fixes diagnosed from 30k baseline run:
+  1. Per-sample mean KL divergence (instead of full-batch sum) + beta=0.05
+     to prevent posterior collapse of the 16D latent variable z.
+  2. Separate optimizers for PPO (actor+critic+std) and CENet (encoder+decoder)
+     so VAE gradients never drown out PPO gradients or collapse adaptive LR.
+  3. Built-in running obs normalization + std clamping to [0.05, 1.0].
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ from .rollout_storage_dwaq import RolloutStorageDWAQ
 
 
 class DWAQPPO:
-  """PPO extended with DreamWaQ β-VAE context encoder for blind locomotion."""
+  """PPO extended with decoupled DreamWaQ β-VAE context encoder."""
 
   def __init__(
     self,
@@ -27,6 +32,7 @@ class DWAQPPO:
     value_loss_coef: float = 1.0,
     entropy_coef: float = 0.01,
     learning_rate: float = 1e-3,
+    cenet_learning_rate: float = 1e-3,
     max_grad_norm: float = 1.0,
     use_clipped_value_loss: bool = True,
     schedule: str = "adaptive",
@@ -42,10 +48,14 @@ class DWAQPPO:
     self.desired_kl = desired_kl
     self.schedule = schedule
     self.learning_rate = learning_rate
+    self.cenet_learning_rate = cenet_learning_rate
 
     self.policy = policy.to(self.device)
     self.storage: RolloutStorageDWAQ | None = None
-    self.optimizer = optim.Adam(self.policy.parameters(), lr=learning_rate)
+    self.optimizer = optim.Adam(self.policy.ppo_parameters(), lr=learning_rate)
+    self.cenet_optimizer = optim.Adam(
+      self.policy.cenet_parameters(), lr=cenet_learning_rate
+    )
     self.transition = RolloutStorageDWAQ.Transition()
 
     self.clip_param = clip_param
@@ -89,7 +99,8 @@ class DWAQPPO:
     critic_obs: torch.Tensor,
     obs_history: torch.Tensor,
   ) -> torch.Tensor:
-    self.transition.actions = self.policy.act(obs, obs_history).detach()
+    self.policy.update_normalizers(obs, critic_obs)
+    self.transition.actions = self.policy.act(obs, obs_history, detach_code=True).detach()
     self.transition.values = self.policy.evaluate(critic_obs).detach()
     self.transition.actions_log_prob = self.policy.get_actions_log_prob(
       self.transition.actions
@@ -126,7 +137,7 @@ class DWAQPPO:
     last_values = self.policy.evaluate(last_critic_obs).detach()
     self.storage.compute_returns(last_values, self.gamma, self.lam)
 
-  def update(self, beta: float = 1.0) -> dict[str, float]:
+  def update(self, beta: float = 0.05) -> dict[str, float]:
     assert self.storage is not None
     mean_value_loss = 0.0
     mean_surrogate_loss = 0.0
@@ -152,14 +163,47 @@ class DWAQPPO:
       old_mu_batch,
       old_sigma_batch,
     ) in generator:
-      self.policy.act(obs_batch, obs_hist_batch)
+      # ------------------------------------------------------------------
+      # 1. Decoupled β-VAE Context Encoder update
+      # ------------------------------------------------------------------
+      (
+        _code,
+        code_vel,
+        decode,
+        _mean_vel,
+        _logvar_vel,
+        mean_latent,
+        logvar_latent,
+      ) = self.policy.cenet_forward(obs_hist_batch)
+
+      vel_target = critic_obs_batch[:, vel_start:vel_end].detach()
+      decode_target = self.policy.normalize_obs(obs_batch[:, : self.obs_dim]).detach()
+
+      vel_loss = nn.MSELoss()(code_vel, vel_target)
+      recon_loss = nn.MSELoss()(decode, decode_target)
+      # Per-sample mean KL divergence (sum over latent dims, mean over batch)
+      logvar_clamped = torch.clamp(logvar_latent, min=-10.0, max=2.0)
+      kl_div = torch.mean(
+        -0.5 * torch.sum(1.0 + logvar_clamped - mean_latent.pow(2) - logvar_clamped.exp(), dim=-1)
+      )
+      autoenc_loss = vel_loss + recon_loss + beta * kl_div
+
+      self.cenet_optimizer.zero_grad()
+      autoenc_loss.backward()
+      nn.utils.clip_grad_norm_(self.policy.cenet_parameters(), self.max_grad_norm)
+      self.cenet_optimizer.step()
+
+      # ------------------------------------------------------------------
+      # 2. PPO Actor-Critic update (detached latent code)
+      # ------------------------------------------------------------------
+      self.policy.act(obs_batch, obs_hist_batch, detach_code=True)
       actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
       value_batch = self.policy.evaluate(critic_obs_batch)
       mu_batch = self.policy.action_mean
       sigma_batch = self.policy.action_std
       entropy_batch = self.policy.entropy
 
-      # Adaptive learning rate based on KL divergence
+      # Adaptive learning rate based on PPO KL divergence
       if self.desired_kl is not None and self.schedule == "adaptive":
         with torch.inference_mode():
           kl = torch.sum(
@@ -177,29 +221,6 @@ class DWAQPPO:
           for param_group in self.optimizer.param_groups:
             param_group["lr"] = self.learning_rate
 
-      # β-VAE context encoder loss
-      (
-        _code,
-        code_vel,
-        decode,
-        _mean_vel,
-        _logvar_vel,
-        mean_latent,
-        logvar_latent,
-      ) = self.policy.cenet_forward(obs_hist_batch)
-
-      vel_target = critic_obs_batch[:, vel_start:vel_end].detach()
-      decode_target = obs_batch[:, : self.obs_dim].detach()
-
-      vel_loss = nn.MSELoss()(code_vel, vel_target)
-      recon_loss = nn.MSELoss()(decode, decode_target)
-      logvar_clamped = torch.clamp(logvar_latent, min=-10.0, max=10.0)
-      kl_div = -0.5 * torch.sum(
-        1 + logvar_clamped - mean_latent.pow(2) - logvar_clamped.exp()
-      )
-      autoenc_loss = (vel_loss + recon_loss + beta * kl_div) / self.num_mini_batches
-
-      # PPO surrogate loss
       ratio = torch.exp(
         actions_log_prob_batch - torch.squeeze(old_actions_log_prob_batch)
       )
@@ -209,7 +230,6 @@ class DWAQPPO:
       )
       surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
 
-      # Value loss
       if self.use_clipped_value_loss:
         value_clipped = target_values_batch + (
           value_batch - target_values_batch
@@ -220,17 +240,20 @@ class DWAQPPO:
       else:
         value_loss = (returns_batch - value_batch).pow(2).mean()
 
-      loss = (
+      ppo_loss = (
         surrogate_loss
         + self.value_loss_coef * value_loss
         - self.entropy_coef * entropy_batch.mean()
-        + autoenc_loss
       )
 
       self.optimizer.zero_grad()
-      loss.backward()
-      nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
+      ppo_loss.backward()
+      nn.utils.clip_grad_norm_(self.policy.ppo_parameters(), self.max_grad_norm)
       self.optimizer.step()
+
+      # Keep learned std bounded so exploration noise cannot explode
+      with torch.no_grad():
+        self.policy.std.clamp_(self.policy.min_noise_std, self.policy.max_noise_std)
 
       mean_value_loss += value_loss.item()
       mean_surrogate_loss += surrogate_loss.item()
@@ -242,6 +265,7 @@ class DWAQPPO:
     num_updates = self.num_learning_epochs * self.num_mini_batches
     mean_value_loss /= num_updates
     mean_surrogate_loss /= num_updates
+    mean_autoenc_loss /= num_updates
     mean_vel_loss /= num_updates
     mean_recon_loss /= num_updates
     mean_kl_loss /= num_updates

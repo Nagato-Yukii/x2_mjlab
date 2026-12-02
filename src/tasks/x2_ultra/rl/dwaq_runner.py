@@ -23,21 +23,34 @@ from .dwaq_ppo import DWAQPPO
 
 
 class _OnnxDwaqPolicy(nn.Module):
-  """ONNX-exportable wrapper combining deterministic CENet encoder + Actor."""
+  """ONNX-exportable wrapper combining obs normalization + deterministic CENet + Actor."""
 
   def __init__(self, policy: ActorCriticDWAQ):
     super().__init__()
+    self.obs_normalizer = policy.obs_normalizer
+    self.obs_normalization = policy.obs_normalization
+    self.history_len = policy.history_len
+    self.obs_dim = policy.obs_dim
+    self.cenet_in_dim = policy.cenet_in_dim
     self.encoder = policy.encoder
     self.encode_mean_vel = policy.encode_mean_vel
     self.encode_mean_latent = policy.encode_mean_latent
     self.actor = policy.actor
 
   def forward(self, obs: torch.Tensor, obs_hist: torch.Tensor) -> torch.Tensor:
-    hidden = self.encoder(obs_hist)
+    norm_obs = self.obs_normalizer(obs)
+    if self.obs_normalization:
+      b = obs_hist.shape[0]
+      norm_hist = self.obs_normalizer(
+        obs_hist.view(b, self.history_len, self.obs_dim)
+      ).reshape(b, self.cenet_in_dim)
+    else:
+      norm_hist = obs_hist
+    hidden = self.encoder(norm_hist)
     code = torch.cat(
       (self.encode_mean_vel(hidden), self.encode_mean_latent(hidden)), dim=-1
     )
-    return self.actor(torch.cat((code, obs), dim=-1))
+    return self.actor(torch.cat((code, norm_obs), dim=-1))
 
 
 class DWAQOnPolicyRunner:
@@ -63,13 +76,15 @@ class DWAQOnPolicyRunner:
     num_critic_obs = int(obs_td["critic"].shape[-1])
     cenet_in_dim = int(obs_td["obs_hist"].shape[-1])
     cenet_out_dim = int(self.cfg.get("cenet_out_dim", 19))
-    self.beta = float(self.cfg.get("vae_beta", 1.0))
+    self.beta = float(self.cfg.get("vae_beta", 0.05))
+    cenet_lr = float(self.cfg.get("cenet_learning_rate", 1e-3))
 
     actor_hidden = tuple(self.actor_cfg.get("hidden_dims", (512, 256, 128)))
     critic_hidden = tuple(self.critic_cfg.get("hidden_dims", (512, 256, 128)))
     activation = str(self.actor_cfg.get("activation", "elu"))
+    obs_normalization = bool(self.actor_cfg.get("obs_normalization", True))
     dist_cfg = self.actor_cfg.get("distribution_cfg") or {}
-    init_noise_std = float(dist_cfg.get("init_std", 1.0))
+    init_noise_std = float(dist_cfg.get("init_std", 0.8))
 
     policy = ActorCriticDWAQ(
       num_actor_obs=num_obs + cenet_out_dim,
@@ -82,6 +97,7 @@ class DWAQOnPolicyRunner:
       critic_hidden_dims=critic_hidden,
       activation=activation,
       init_noise_std=init_noise_std,
+      obs_normalization=obs_normalization,
     ).to(self.device)
 
     alg_keys = (
@@ -104,6 +120,7 @@ class DWAQOnPolicyRunner:
       policy=policy,
       device=self.device,
       obs_dim=num_obs,
+      cenet_learning_rate=cenet_lr,
       **filtered_alg_cfg,
     )
 
@@ -264,16 +281,18 @@ class DWAQOnPolicyRunner:
     print(
       f"[DWAQ] iter {it}/{tot_iter} | fps: {fps} | "
       f"rew: {mean_rew} | len: {mean_len} | "
+      f"std: {self.alg.policy.std.mean().item():.2f} | "
       f"vf: {loss_dict['value_function']:.4f} | "
       f"surr: {loss_dict['surrogate']:.4f} | "
       f"ae: {loss_dict['autoencoder']:.4f} "
-      f"(vel: {loss_dict['vel_mse']:.4f}, recon: {loss_dict['recon_mse']:.4f})"
+      f"(vel: {loss_dict['vel_mse']:.4f}, recon: {loss_dict['recon_mse']:.4f}, kl: {loss_dict['kl_div']:.3f})"
     )
 
   def save(self, path: str, infos: dict | None = None) -> None:
     saved_dict = {
       "model_state_dict": self.alg.policy.state_dict(),
       "optimizer_state_dict": self.alg.optimizer.state_dict(),
+      "cenet_optimizer_state_dict": self.alg.cenet_optimizer.state_dict(),
       "iter": self.current_learning_iteration,
       "infos": infos,
     }
@@ -324,6 +343,8 @@ class DWAQOnPolicyRunner:
     self.alg.policy.load_state_dict(loaded_dict["model_state_dict"], strict=strict)
     if load_optimizer and "optimizer_state_dict" in loaded_dict:
       self.alg.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
+    if load_optimizer and "cenet_optimizer_state_dict" in loaded_dict:
+      self.alg.cenet_optimizer.load_state_dict(loaded_dict["cenet_optimizer_state_dict"])
     self.current_learning_iteration = int(loaded_dict.get("iter", 0))
     return loaded_dict.get("infos")
 

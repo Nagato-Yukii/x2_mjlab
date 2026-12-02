@@ -38,8 +38,16 @@ from mjlab.sensor import (
   TerrainHeightSensorCfg,
 )
 from mjlab.sim import MujocoCfg, SimulationCfg
-from mjlab.terrains import TerrainEntityCfg
-from mjlab.terrains.config import ROUGH_TERRAINS_CFG
+from mjlab.terrains import (
+  BoxFlatTerrainCfg,
+  BoxInvertedPyramidStairsTerrainCfg,
+  BoxPyramidStairsTerrainCfg,
+  HfPyramidSlopedTerrainCfg,
+  HfRandomUniformTerrainCfg,
+  HfWaveTerrainCfg,
+  TerrainEntityCfg,
+  TerrainGeneratorCfg,
+)
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
 from mjlab.viewer import ViewerConfig
 
@@ -60,8 +68,64 @@ class DwaqOnPolicyRunnerCfg(RslRlOnPolicyRunnerCfg):
 
   cenet_out_dim: int = 19
   """Context encoder output dim: 3 (velocity estimate) + 16 (latent z)."""
-  vae_beta: float = 1.0
-  """KL divergence weight β in β-VAE loss."""
+  vae_beta: float = 0.05
+  """Per-sample KL divergence weight β in β-VAE loss (avoids posterior collapse)."""
+  cenet_learning_rate: float = 1.0e-3
+  """Independent learning rate for the β-VAE Context Encoder optimizer."""
+
+
+DWAQ_TERRAINS_CFG = TerrainGeneratorCfg(
+  size=(10.0, 10.0),
+  border_width=20.0,
+  num_rows=10,
+  num_cols=20,
+  curriculum=True,
+  sub_terrains={
+    "flat": BoxFlatTerrainCfg(proportion=0.10),
+    "pyramid_stairs": BoxPyramidStairsTerrainCfg(
+      proportion=0.25,
+      border_width=1.0,
+      step_height_range=(0.03, 0.16),
+      step_width=0.30,
+      platform_width=2.5,
+      holes=False,
+    ),
+    "pyramid_stairs_inv": BoxInvertedPyramidStairsTerrainCfg(
+      proportion=0.25,
+      border_width=1.0,
+      step_height_range=(0.03, 0.16),
+      step_width=0.30,
+      platform_width=2.5,
+      holes=False,
+    ),
+    "hf_pyramid_slope": HfPyramidSlopedTerrainCfg(
+      proportion=0.10,
+      slope_range=(0.0, 0.40),
+      platform_width=2.0,
+      inverted=False,
+      border_width=0.25,
+    ),
+    "hf_pyramid_slope_inv": HfPyramidSlopedTerrainCfg(
+      proportion=0.10,
+      slope_range=(0.0, 0.40),
+      platform_width=2.0,
+      inverted=True,
+      border_width=0.25,
+    ),
+    "random_rough": HfRandomUniformTerrainCfg(
+      proportion=0.10,
+      noise_range=(0.02, 0.10),
+      noise_step=0.02,
+      border_width=0.25,
+    ),
+    "wave_terrain": HfWaveTerrainCfg(
+      proportion=0.10,
+      amplitude_range=(0.0, 0.18),
+      num_waves=4,
+      border_width=0.25,
+    ),
+  },
+)
 
 
 def _make_dwaq_actor_terms() -> dict[str, ObservationTermCfg]:
@@ -358,18 +422,18 @@ def x2_ultra_dwaq_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     # Velocity tracking
     "track_lin_vel_xy_exp": RewardTermCfg(
       func=vel_mdp.track_linear_velocity,
-      weight=2.0,
+      weight=2.5,
       params={"command_name": "twist", "std": 0.5},
     ),
     "track_ang_vel_z_exp": RewardTermCfg(
       func=vel_mdp.track_angular_velocity,
-      weight=2.0,
+      weight=1.5,
       params={"command_name": "twist", "std": 0.5},
     ),
     # Motion quality
     "lin_vel_z_l2": RewardTermCfg(func=x2_mdp.lin_vel_z_l2, weight=-1.0),
     "ang_vel_xy_l2": RewardTermCfg(func=x2_mdp.ang_vel_xy_l2, weight=-0.05),
-    "energy": RewardTermCfg(func=x2_mdp.energy, weight=-1e-3),
+    "energy": RewardTermCfg(func=x2_mdp.energy, weight=-5e-5),
     "dof_acc_l2": RewardTermCfg(func=envs_mdp.joint_acc_l2, weight=-2.5e-7),
     "action_rate_l2": RewardTermCfg(func=envs_mdp.action_rate_l2, weight=-0.01),
     # Contacts
@@ -456,7 +520,7 @@ def x2_ultra_dwaq_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "joint_deviation_arms": RewardTermCfg(
       func=x2_mdp.joint_deviation_l1,
-      weight=-0.2,
+      weight=-0.1,
       params={
         "asset_cfg": SceneEntityCfg(
           "robot",
@@ -483,7 +547,7 @@ def x2_ultra_dwaq_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       },
     ),
     # DreamWaQ core locomotion rewards
-    "alive": RewardTermCfg(func=envs_mdp.is_alive, weight=0.15),
+    "alive": RewardTermCfg(func=envs_mdp.is_alive, weight=0.5),
     "idle_penalty": RewardTermCfg(
       func=x2_mdp.idle_when_commanded,
       weight=-2.0,
@@ -502,12 +566,12 @@ def x2_ultra_dwaq_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "feet_swing_height": RewardTermCfg(
       func=x2_mdp.feet_swing_height,
-      weight=-0.2,
+      weight=-0.5,
       params={
         "sensor_name": feet_ground_cfg.name,
         "asset_cfg": foot_site_cfg,
         "height_sensor_name": foot_height_scan.name,
-        "target_height": 0.08,
+        "target_height": 0.14,
       },
     ),
   }
@@ -539,8 +603,8 @@ def x2_ultra_dwaq_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
   terrain_cfg = TerrainEntityCfg(
     terrain_type="generator",
-    terrain_generator=ROUGH_TERRAINS_CFG,
-    max_init_terrain_level=5,
+    terrain_generator=DWAQ_TERRAINS_CFG,
+    max_init_terrain_level=2,
   )
   if terrain_cfg.terrain_generator is not None:
     terrain_cfg.terrain_generator.curriculum = True
@@ -577,13 +641,13 @@ def x2_ultra_dwaq_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     sim=SimulationCfg(
       nconmax=None,
-      njmax=300,
+      njmax=1000,
       contact_sensor_maxmatch=500,
       mujoco=MujocoCfg(
         timestep=0.005,
         iterations=10,
         ls_iterations=20,
-        ccd_iterations=500,
+        ccd_iterations=50,
       ),
     ),
     decimation=4,
@@ -607,22 +671,22 @@ def x2_ultra_dwaq_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
 
 def x2_ultra_dwaq_runner_cfg() -> DwaqOnPolicyRunnerCfg:
-  """DreamWaQ runner config matching G1DWAQ_Lab X2UltraDwaqAgentCfg."""
+  """DreamWaQ runner config with decoupled β-VAE + obs normalization."""
   return DwaqOnPolicyRunnerCfg(
     actor=RslRlModelCfg(
       hidden_dims=(512, 256, 128),
       activation="elu",
-      obs_normalization=False,
+      obs_normalization=True,
       distribution_cfg={
         "class_name": "GaussianDistribution",
-        "init_std": 1.0,
+        "init_std": 0.8,
         "std_type": "scalar",
       },
     ),
     critic=RslRlModelCfg(
       hidden_dims=(512, 256, 128),
       activation="elu",
-      obs_normalization=False,
+      obs_normalization=True,
     ),
     algorithm=RslRlPpoAlgorithmCfg(
       value_loss_coef=1.0,
@@ -640,9 +704,10 @@ def x2_ultra_dwaq_runner_cfg() -> DwaqOnPolicyRunnerCfg:
     ),
     experiment_name="x2ultra_dreamwaq",
     logger="tensorboard",
-    save_interval=100,
+    save_interval=1000,
     num_steps_per_env=24,
     max_iterations=10001,
     cenet_out_dim=19,
-    vae_beta=1.0,
+    vae_beta=0.05,
+    cenet_learning_rate=1.0e-3,
   )
