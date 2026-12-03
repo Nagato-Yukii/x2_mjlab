@@ -409,3 +409,67 @@ def illegal_contact(
   assert sensor.data.force is not None
   net_forces = torch.norm(sensor.data.force, dim=-1)
   return torch.any(net_forces > threshold, dim=1)
+
+
+# ===========================================================================
+# Curriculums
+# ===========================================================================
+
+
+def terrain_levels_dwaq(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor,
+  command_name: str = "twist",
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+  up_ratio: float = 0.35,
+) -> torch.Tensor:
+  """Terrain curriculum that avoids penalizing curved/turning trajectories.
+
+  - Promotes (`move_up`) when the robot travels > `up_ratio * terrain_size` (3.5m on
+    10m patch), OR survives the full episode while tracking a turning/moderate command
+    without falling.
+  - Demotes (`move_down`) when the robot falls early (terminated) or stalls on a
+    mostly-straight command (`|wz| < 0.3`).
+  """
+  asset: Entity = env.scene[asset_cfg.name]
+  terrain = env.scene.terrain
+  assert terrain is not None
+  terrain_generator = terrain.cfg.terrain_generator
+  assert terrain_generator is not None
+
+  command = env.command_manager.get_command(command_name)
+  assert command is not None
+
+  distance = torch.norm(
+    asset.data.root_link_pos_w[env_ids, :2] - env.scene.env_origins[env_ids, :2], dim=1
+  )
+  cmd_xy_norm = torch.norm(command[env_ids, :2], dim=1)
+  cmd_wz_abs = torch.abs(command[env_ids, 2])
+  terminated = env.termination_manager.terminated[env_ids]
+  survived_full = (~terminated) & (
+    env.episode_length_buf[env_ids] >= env.max_episode_length - 1
+  )
+
+  # Level up: crossed enough terrain OR survived full episode while moving/turning
+  move_up = (distance > terrain_generator.size[0] * up_ratio) | (
+    survived_full
+    & (
+      ((cmd_xy_norm > 0.25) & (distance > 2.0))
+      | ((cmd_wz_abs > 0.4) & (distance > 0.8))
+    )
+  )
+
+  # Level down: fell over early, or stalled on a straight-line command
+  stalled_straight = (
+    (cmd_wz_abs < 0.3)
+    & (cmd_xy_norm > 0.25)
+    & (distance < cmd_xy_norm * env.max_episode_length_s * 0.35)
+  )
+  move_down = (terminated | stalled_straight) & (~move_up)
+
+  if env.common_step_counter == 0:
+    move_up = torch.zeros_like(move_up)
+    move_down = torch.zeros_like(move_down)
+
+  terrain.update_env_origins(env_ids, move_up, move_down)
+  return torch.mean(terrain.terrain_levels.float())

@@ -427,7 +427,7 @@ def x2_ultra_dwaq_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "track_ang_vel_z_exp": RewardTermCfg(
       func=vel_mdp.track_angular_velocity,
-      weight=1.5,
+      weight=2.0,
       params={"command_name": "twist", "std": 0.5},
     ),
     # Motion quality
@@ -596,8 +596,8 @@ def x2_ultra_dwaq_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   ##
   curriculum = {
     "terrain_levels": CurriculumTermCfg(
-      func=vel_mdp.terrain_levels_vel,
-      params={"command_name": "twist"},
+      func=x2_mdp.terrain_levels_dwaq,
+      params={"command_name": "twist", "up_ratio": 0.35},
     ),
   }
 
